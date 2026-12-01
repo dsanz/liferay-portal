@@ -104,6 +104,7 @@ import com.liferay.object.model.ObjectRelationship;
 import com.liferay.object.service.ObjectDefinitionLocalService;
 import com.liferay.object.service.ObjectDefinitionSettingLocalService;
 import com.liferay.object.service.ObjectEntryLocalService;
+import com.liferay.object.service.ObjectEntryService;
 import com.liferay.object.service.ObjectFieldLocalService;
 import com.liferay.object.service.ObjectRelationshipLocalService;
 import com.liferay.object.test.util.ObjectDefinitionTestUtil;
@@ -115,6 +116,7 @@ import com.liferay.petra.function.UnsafeBiConsumer;
 import com.liferay.petra.function.UnsafeFunction;
 import com.liferay.petra.function.transform.TransformUtil;
 import com.liferay.petra.lang.SafeCloseable;
+import com.liferay.petra.string.CharPool;
 import com.liferay.petra.string.StringBundler;
 import com.liferay.petra.string.StringPool;
 import com.liferay.portal.kernel.backgroundtask.BackgroundTask;
@@ -146,7 +148,11 @@ import com.liferay.portal.kernel.sanitizer.SanitizerUtil;
 import com.liferay.portal.kernel.search.Sort;
 import com.liferay.portal.kernel.search.filter.Filter;
 import com.liferay.portal.kernel.security.permission.ActionKeys;
+import com.liferay.portal.kernel.security.permission.PermissionChecker;
+import com.liferay.portal.kernel.security.permission.PermissionCheckerFactoryUtil;
+import com.liferay.portal.kernel.security.permission.PermissionThreadLocal;
 import com.liferay.portal.kernel.security.permission.ResourceActionsUtil;
+import com.liferay.portal.kernel.security.permission.resource.ModelResourcePermission;
 import com.liferay.portal.kernel.service.ClassNameLocalService;
 import com.liferay.portal.kernel.service.CompanyLocalService;
 import com.liferay.portal.kernel.service.GroupLocalService;
@@ -155,6 +161,7 @@ import com.liferay.portal.kernel.service.ResourceActionLocalService;
 import com.liferay.portal.kernel.service.ResourcePermissionLocalService;
 import com.liferay.portal.kernel.service.RoleLocalService;
 import com.liferay.portal.kernel.service.ServiceContext;
+import com.liferay.portal.kernel.service.ServiceContextThreadLocal;
 import com.liferay.portal.kernel.service.SystemEventLocalService;
 import com.liferay.portal.kernel.service.UserGroupLocalService;
 import com.liferay.portal.kernel.service.UserLocalService;
@@ -178,6 +185,8 @@ import com.liferay.portal.kernel.util.FileUtil;
 import com.liferay.portal.kernel.util.GetterUtil;
 import com.liferay.portal.kernel.util.HashMapBuilder;
 import com.liferay.portal.kernel.util.HashMapDictionaryBuilder;
+import com.liferay.portal.kernel.util.HtmlUtil;
+import com.liferay.portal.kernel.util.HttpComponentsUtil;
 import com.liferay.portal.kernel.util.LinkedHashMapBuilder;
 import com.liferay.portal.kernel.util.ListUtil;
 import com.liferay.portal.kernel.util.LocaleUtil;
@@ -189,6 +198,7 @@ import com.liferay.portal.kernel.util.StringUtil;
 import com.liferay.portal.kernel.util.TempFileEntryUtil;
 import com.liferay.portal.kernel.util.Time;
 import com.liferay.portal.kernel.util.Validator;
+import com.liferay.portal.kernel.util.WebKeys;
 import com.liferay.portal.kernel.workflow.WorkflowConstants;
 import com.liferay.portal.kernel.workflow.WorkflowDefinition;
 import com.liferay.portal.kernel.xml.Document;
@@ -278,6 +288,8 @@ import org.osgi.framework.ServiceRegistration;
 
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.skyscreamer.jsonassert.JSONCompareMode;
+
+import org.springframework.mock.web.MockHttpServletRequest;
 
 /**
  * @author Vendel Toreki
@@ -4140,18 +4152,34 @@ public class BatchEnginePortletDataHandlerTest {
 	}
 
 	@Test
-	@TestInfo("LPD-72635")
+	@TestInfo({"LPD-72635", "LPD-119476"})
 	public void testExportImportSiteObjectEntriesWithRichTextAndURLs()
 		throws Exception {
 
-		// File entry from a depot entry
-
-		DepotEntry depotEntry = _addDepotEntry();
+		// Attachment from a different group
 
 		ObjectDefinition objectDefinition = _addObjectDefinition(
 			ObjectDefinitionConstants.SCOPE_SITE);
 
+		Group differentGroup = GroupTestUtil.addGroup();
 		Group sourceGroup = GroupTestUtil.addGroup();
+
+		_testExportImportSiteObjectEntriesWithRichTextAndAttachmentURLs(
+			false, differentGroup, objectDefinition, sourceGroup);
+
+		// Attachment from the same group
+
+		_testExportImportSiteObjectEntriesWithRichTextAndAttachmentURLs(
+			true, sourceGroup, objectDefinition, sourceGroup);
+
+		// Attachment with download permission
+
+		_testExportImportSiteObjectEntriesWithRichTextAndAttachmentURLsDownloadPermission(
+			objectDefinition);
+
+		// File entry from a depot entry
+
+		DepotEntry depotEntry = _addDepotEntry();
 
 		_testExportImportSiteObjectEntriesWithRichTextAndURLs(
 			null, null, false, false, depotEntry.getGroupId(), false,
@@ -4187,8 +4215,6 @@ public class BatchEnginePortletDataHandlerTest {
 			true, depotEntry.getGroupId(), true, objectDefinition, sourceGroup);
 
 		// File entry from a different group
-
-		Group differentGroup = GroupTestUtil.addGroup();
 
 		_testExportImportSiteObjectEntriesWithRichTextAndURLs(
 			null, null, false, false, differentGroup.getGroupId(), false,
@@ -6848,6 +6874,16 @@ public class BatchEnginePortletDataHandlerTest {
 			kaleoDefinition.getKaleoDefinitionId());
 	}
 
+	private FileEntry _getAttachmentFileEntry(ObjectEntry objectEntry)
+		throws Exception {
+
+		Map<String, Serializable> values = objectEntry.getValues();
+
+		return _dlAppLocalService.getFileEntry(
+			GetterUtil.getLong(
+				values.get(_OBJECT_FIELD_NAME_ATTACHMENT_USER_COMPUTER)));
+	}
+
 	private List<ObjectField> _getAttachmentObjectFields(
 			ObjectDefinition objectDefinition)
 		throws Exception {
@@ -6859,6 +6895,27 @@ public class BatchEnginePortletDataHandlerTest {
 			_objectFieldLocalService.getObjectField(
 				objectDefinition.getObjectDefinitionId(),
 				_OBJECT_FIELD_NAME_ATTACHMENT_USER_COMPUTER));
+	}
+
+	private String _getAttachmentURL(
+		String downloadURL, Group group, ObjectDefinition objectDefinition,
+		String objectEntryExternalReferenceCode,
+		String objectFieldExternalReferenceCode) {
+
+		String url = HttpComponentsUtil.addParameter(
+			downloadURL, "groupExternalReferenceCode",
+			group.getExternalReferenceCode());
+
+		url = HttpComponentsUtil.addParameter(
+			url, "objectDefinitionExternalReferenceCode",
+			objectDefinition.getExternalReferenceCode());
+		url = HttpComponentsUtil.addParameter(
+			url, "objectEntryExternalReferenceCode",
+			objectEntryExternalReferenceCode);
+
+		return HttpComponentsUtil.addParameter(
+			url, "objectFieldExternalReferenceCode",
+			objectFieldExternalReferenceCode);
 	}
 
 	private JSONArray _getClassExternalReferenceCodesJSONArray(
@@ -7133,6 +7190,11 @@ public class BatchEnginePortletDataHandlerTest {
 			kaleoNotifications.toString(), 1, kaleoNotifications.size());
 
 		return kaleoNotifications.get(0);
+	}
+
+	private String _getLinkTag(FileEntry fileEntry, String url) {
+		return String.format(
+			"<p><a href=\"%s\">%s</a></p>", url, fileEntry.getTitle());
 	}
 
 	private LogCapture _getLogCapture(boolean expectError) {
@@ -7995,8 +8057,7 @@ public class BatchEnginePortletDataHandlerTest {
 
 		if (deleteFileEntry == DeleteFileEntry.BEFORE_EXPORT) {
 			for (FileEntry fileEntry : fileEntries.values()) {
-				_dlAppLocalService.deleteFileEntry(
-					fileEntry.getFileEntryId());
+				_dlAppLocalService.deleteFileEntry(fileEntry.getFileEntryId());
 			}
 		}
 
@@ -8011,8 +8072,7 @@ public class BatchEnginePortletDataHandlerTest {
 
 		if (deleteFileEntry == DeleteFileEntry.BEFORE_IMPORT) {
 			for (FileEntry fileEntry : fileEntries.values()) {
-				_dlAppLocalService.deleteFileEntry(
-					fileEntry.getFileEntryId());
+				_dlAppLocalService.deleteFileEntry(fileEntry.getFileEntryId());
 			}
 		}
 
@@ -8099,6 +8159,302 @@ public class BatchEnginePortletDataHandlerTest {
 		}
 
 		_deleteObjectEntries(importedObjectEntry);
+	}
+
+	private void
+			_testExportImportSiteObjectEntriesWithRichTextAndAttachmentURLs(
+				boolean expectedRecalculateURL, Group group,
+				ObjectDefinition objectDefinition, Group sourceGroup)
+		throws Exception {
+
+		Map<String, FileEntry> fileEntries =
+			HashMapBuilder.<String, FileEntry>put(
+				LocaleUtil.toLanguageId(LocaleUtil.SPAIN),
+				_addImageFileEntry(group.getGroupId())
+			).put(
+				LocaleUtil.toLanguageId(LocaleUtil.US),
+				_addImageFileEntry(group.getGroupId())
+			).put(
+				_OBJECT_FIELD_NAME_RICH_TEXT,
+				_addImageFileEntry(group.getGroupId())
+			).build();
+
+		String objectEntryExternalReferenceCode = RandomTestUtil.randomString();
+		String objectFieldExternalReferenceCode = RandomTestUtil.randomString();
+		Group targetGroup = GroupTestUtil.addGroup();
+
+		Group expectedGroup = group;
+
+		if (expectedRecalculateURL) {
+			expectedGroup = targetGroup;
+		}
+
+		Map<String, String> expectedRichTextValues = new HashMap<>();
+		Map<String, String> richTextValues = new HashMap<>();
+
+		for (Map.Entry<String, FileEntry> entry : fileEntries.entrySet()) {
+			FileEntry fileEntry = entry.getValue();
+
+			expectedRichTextValues.put(
+				entry.getKey(),
+				_sanitize(
+					_getLinkTag(
+						fileEntry,
+						_getAttachmentURL(
+							HttpComponentsUtil.addParameter(
+								_getPreviewURL(
+									_getFriendlyURL(fileEntry), expectedGroup),
+								"download", true),
+							expectedGroup, objectDefinition,
+							objectEntryExternalReferenceCode,
+							objectFieldExternalReferenceCode)),
+					targetGroup, objectDefinition));
+			richTextValues.put(
+				entry.getKey(),
+				_sanitize(
+					_getLinkTag(
+						fileEntry,
+						_getAttachmentURL(
+							_dlURLHelper.getDownloadURL(
+								fileEntry, fileEntry.getFileVersion(), null,
+								StringPool.BLANK, false, false, true),
+							group, objectDefinition,
+							objectEntryExternalReferenceCode,
+							objectFieldExternalReferenceCode)),
+					sourceGroup, objectDefinition));
+		}
+
+		ObjectEntry objectEntry = _addObjectEntry(
+			sourceGroup.getGroupId(), objectDefinition,
+			_getObjectEntryValues(objectDefinition, richTextValues));
+
+		File larFile = new ExportImportExecutor(
+		).withGroupId(
+			sourceGroup.getGroupId()
+		).withIncludeDocumentLibrary(
+			true
+		).withObjectEntries(
+			objectDefinition
+		).executeExport();
+
+		_objectEntryLocalService.deleteObjectEntry(
+			objectEntry.getObjectEntryId());
+
+		new ExportImportExecutor(
+		).withGroupId(
+			targetGroup.getGroupId()
+		).withIncludeDocumentLibrary(
+			true
+		).withLARFile(
+			larFile
+		).withObjectEntries(
+			objectDefinition
+		).executeImport();
+
+		List<ObjectEntry> objectEntries =
+			_objectEntryLocalService.getObjectEntries(
+				targetGroup.getGroupId(),
+				objectDefinition.getObjectDefinitionId(), QueryUtil.ALL_POS,
+				QueryUtil.ALL_POS);
+
+		ObjectEntry importedObjectEntry = objectEntries.get(0);
+
+		Map<String, String> importedRichTextValues = _getRichTextValues(
+			objectDefinition, importedObjectEntry);
+
+		for (Map.Entry<String, String> entry :
+				expectedRichTextValues.entrySet()) {
+
+			String importedRichTextValue = GetterUtil.getString(
+				importedRichTextValues.get(entry.getKey()));
+
+			Assert.assertTrue(importedRichTextValue.contains(entry.getValue()));
+		}
+
+		_deleteObjectEntries(importedObjectEntry);
+
+		Assert.assertEquals(objectEntries.toString(), 1, objectEntries.size());
+	}
+
+	private void
+			_testExportImportSiteObjectEntriesWithRichTextAndAttachmentURLsDownloadPermission(
+				ObjectDefinition objectDefinition)
+		throws Exception {
+
+		ObjectDefinition attachmentObjectDefinition = _addObjectDefinition(
+			ObjectDefinitionConstants.SCOPE_SITE);
+		Group sourceGroup = GroupTestUtil.addGroup();
+
+		Map<String, ObjectEntry> attachmentObjectEntries = HashMapBuilder.put(
+			LocaleUtil.toLanguageId(LocaleUtil.SPAIN),
+			_addObjectEntry(
+				DLTestUtil.randomTextFileBytes(), sourceGroup.getGroupId(),
+				attachmentObjectDefinition, RandomTestUtil.randomString())
+		).put(
+			LocaleUtil.toLanguageId(LocaleUtil.US),
+			_addObjectEntry(
+				DLTestUtil.randomTextFileBytes(), sourceGroup.getGroupId(),
+				attachmentObjectDefinition, RandomTestUtil.randomString())
+		).put(
+			_OBJECT_FIELD_NAME_RICH_TEXT,
+			_addObjectEntry(
+				DLTestUtil.randomTextFileBytes(), sourceGroup.getGroupId(),
+				attachmentObjectDefinition, RandomTestUtil.randomString())
+		).build();
+
+		ObjectField attachmentObjectField =
+			_objectFieldLocalService.getObjectField(
+				attachmentObjectDefinition.getObjectDefinitionId(),
+				_OBJECT_FIELD_NAME_ATTACHMENT_USER_COMPUTER);
+
+		Map<String, String> richTextValues = new HashMap<>();
+
+		for (Map.Entry<String, ObjectEntry> entry :
+				attachmentObjectEntries.entrySet()) {
+
+			ObjectEntry objectEntry = entry.getValue();
+
+			FileEntry fileEntry = _getAttachmentFileEntry(objectEntry);
+
+			richTextValues.put(
+				entry.getKey(),
+				_getLinkTag(
+					fileEntry,
+					ObjectFieldUtil.getAttachmentDownloadURL(
+						_dlURLHelper, fileEntry, sourceGroup.getGroupId(),
+						attachmentObjectDefinition.getExternalReferenceCode(),
+						objectEntry, _objectEntryService, attachmentObjectField,
+						PermissionThreadLocal.getPermissionChecker(), null)));
+		}
+
+		ObjectEntry richTextObjectEntry = _addObjectEntry(
+			sourceGroup.getGroupId(), objectDefinition,
+			_getObjectEntryValues(objectDefinition, richTextValues));
+
+		File larFile = new ExportImportExecutor(
+		).withGroupId(
+			sourceGroup.getGroupId()
+		).withIncludeDocumentLibrary(
+			true
+		).withObjectEntries(
+			attachmentObjectDefinition
+		).withObjectEntries(
+			objectDefinition
+		).executeExport();
+
+		Group targetGroup = GroupTestUtil.addGroup();
+
+		// Import the attachments first so the links in rich text find them
+
+		new ExportImportExecutor(
+		).withGroupId(
+			targetGroup.getGroupId()
+		).withIncludeDocumentLibrary(
+			true
+		).withLARFile(
+			larFile
+		).withObjectEntries(
+			attachmentObjectDefinition
+		).executeImport();
+
+		new ExportImportExecutor(
+		).withGroupId(
+			targetGroup.getGroupId()
+		).withIncludeDocumentLibrary(
+			true
+		).withLARFile(
+			larFile
+		).withObjectEntries(
+			objectDefinition
+		).executeImport();
+
+		Map<String, String> importedRichTextValues = _getRichTextValues(
+			objectDefinition,
+			_objectEntryLocalService.getObjectEntry(
+				richTextObjectEntry.getExternalReferenceCode(),
+				targetGroup.getGroupId(),
+				objectDefinition.getObjectDefinitionId()));
+
+		PermissionChecker permissionChecker =
+			PermissionCheckerFactoryUtil.create(
+				_userLocalService.getGuestUser(
+					objectDefinition.getCompanyId()));
+		Role role = _roleLocalService.getRole(
+			objectDefinition.getCompanyId(), RoleConstants.GUEST);
+
+		for (Map.Entry<String, ObjectEntry> entry :
+				attachmentObjectEntries.entrySet()) {
+
+			ObjectEntry objectEntry = entry.getValue();
+
+			ObjectEntry importedObjectEntry =
+				_objectEntryLocalService.getObjectEntry(
+					objectEntry.getExternalReferenceCode(),
+					targetGroup.getGroupId(),
+					attachmentObjectDefinition.getObjectDefinitionId());
+
+			FileEntry importedFileEntry = _getAttachmentFileEntry(
+				importedObjectEntry);
+
+			String url = HtmlUtil.unescape(
+				StringUtil.extractFirst(
+					StringUtil.extractLast(
+						importedRichTextValues.get(entry.getKey()), "href=\""),
+					CharPool.QUOTE));
+
+			Assert.assertEquals(
+				StringUtil.extractFirst(
+					_dlURLHelper.getPreviewURL(
+						importedFileEntry, importedFileEntry.getFileVersion(),
+						null, StringPool.BLANK, false, false),
+					CharPool.QUESTION),
+				StringUtil.extractFirst(url, CharPool.QUESTION));
+
+			_resourcePermissionLocalService.setResourcePermissions(
+				objectDefinition.getCompanyId(),
+				attachmentObjectDefinition.getClassName(),
+				ResourceConstants.SCOPE_INDIVIDUAL,
+				String.valueOf(importedObjectEntry.getObjectEntryId()),
+				role.getRoleId(),
+				new String[] {
+					ActionKeys.VIEW,
+					attachmentObjectField.getAttachmentDownloadActionKey()
+				});
+			_resourcePermissionLocalService.setResourcePermissions(
+				objectDefinition.getCompanyId(),
+				attachmentObjectDefinition.getClassName(),
+				ResourceConstants.SCOPE_INDIVIDUAL,
+				String.valueOf(objectEntry.getObjectEntryId()),
+				role.getRoleId(), new String[0]);
+
+			MockHttpServletRequest mockHttpServletRequest =
+				new MockHttpServletRequest();
+
+			mockHttpServletRequest.setAttribute(
+				WebKeys.COMPANY_ID, objectDefinition.getCompanyId());
+			mockHttpServletRequest.setParameters(
+				HttpComponentsUtil.getParameterMap(
+					HttpComponentsUtil.getQueryString(url)));
+
+			ServiceContext serviceContext =
+				ServiceContextTestUtil.getServiceContext();
+
+			serviceContext.setRequest(mockHttpServletRequest);
+
+			ServiceContextThreadLocal.pushServiceContext(serviceContext);
+
+			try {
+				Assert.assertTrue(
+					_dlFileEntryModelResourcePermission.contains(
+						permissionChecker,
+						_dlFileEntryLocalService.getDLFileEntry(
+							importedFileEntry.getFileEntryId()),
+						ActionKeys.DOWNLOAD));
+			}
+			finally {
+				ServiceContextThreadLocal.popServiceContext();
+			}
+		}
 	}
 
 	private void _testExportImportSiteObjectEntriesWithRichTextAndURLs(
@@ -8329,6 +8685,12 @@ public class BatchEnginePortletDataHandlerTest {
 	@Inject
 	private DLFileEntryLocalService _dlFileEntryLocalService;
 
+	@Inject(
+		filter = "model.class.name=com.liferay.document.library.kernel.model.DLFileEntry"
+	)
+	private ModelResourcePermission<DLFileEntry>
+		_dlFileEntryModelResourcePermission;
+
 	@Inject
 	private DLURLHelper _dlURLHelper;
 
@@ -8404,6 +8766,9 @@ public class BatchEnginePortletDataHandlerTest {
 
 	@Inject
 	private ObjectEntryLocalService _objectEntryLocalService;
+
+	@Inject
+	private ObjectEntryService _objectEntryService;
 
 	@Inject
 	private ObjectFieldLocalService _objectFieldLocalService;
